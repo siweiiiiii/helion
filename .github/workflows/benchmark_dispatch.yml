@@ -205,11 +205,8 @@ jobs:
       # ROCm 10.0 matches the 10.x line of the MI350X test job; its first
       # torch is 2.15.
       torch-version: "2.15.*"
-      # Benchmark workloads can retain many ROCm modules; Welford 8192 has
-      # exhausted the container's default limit with 1002 open HSACO files.
-      container-options: --device=/dev/kfd --device=/dev/dri --ulimit nofile=65536:65536
+      container-options: ''
       alias: mi350x
-      rocm-gpu: ${{ strategy.job-index }}
       kernels: ${{ matrix.kernels }}
       env-vars: ${{ github.event.inputs.env_vars }}
       custom-args: ${{ github.event.inputs.custom_args }}

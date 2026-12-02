@@ -41,7 +41,7 @@ on:
         type: string
         default: ""
       rocm-gpu:
-        description: 'GPU index (taken modulo the GPU count) for ROCm runners, which expose every GPU of the host'
+        description: 'GPU index for ROCm runners that do not use an assigned-device container'
         required: false
         type: number
         default: 0
@@ -63,9 +63,9 @@ jobs:
       # best-so-far.
       HELION_AUTOTUNE_BUDGET_SECONDS: "5400"
 
-    container:
-      image: ${{ inputs.image }}
-      options: ${{ inputs.container-options }}
+    container: >-
+      ${{ inputs.runner != 'linux.rocm.gpu.ecosystem.mi350.1' &&
+          fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.image), toJSON(inputs.container-options))) || '' }}
 
     runs-on: ${{ inputs.runner }}
     permissions:
@@ -82,6 +82,19 @@ jobs:
       dependencies: ${{ steps.gather-dependencies.outputs.dependencies }}
 
     steps:
+      - name: Check out code for isolated MI350X
+        if: inputs.runner == 'linux.rocm.gpu.ecosystem.mi350.1'
+        uses: actions/checkout@v7
+
+      - name: Start container with the runner's assigned GPU
+        if: inputs.runner == 'linux.rocm.gpu.ecosystem.mi350.1'
+        env:
+          ROCM_TEST_IMAGE: ${{ inputs.image }}
+        run: |
+          install -m 0755 scripts/spx-gpu-container "$RUNNER_TEMP/spx-gpu-container"
+          # ROCm benchmarks can retain more modules than the default file limit.
+          "$RUNNER_TEMP/spx-gpu-container" start "$ROCM_TEST_IMAGE" --ulimit nofile=65536:65536
+
       - name: Run NVIDIA command
         if: startsWith(inputs.image, 'nvidia')
         run: |
@@ -107,9 +120,11 @@ jobs:
           apt-get install -y git
 
       - name: Check out code
+        if: inputs.runner != 'linux.rocm.gpu.ecosystem.mi350.1'
         uses: actions/checkout@v7
 
       - name: Set up Python
+        id: benchmark-python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ inputs.python-version }}
@@ -118,8 +133,10 @@ jobs:
         uses: astral-sh/setup-uv@v7
 
       - name: Create virtual environment
+        env:
+          UV_PYTHON: ${{ inputs.runner == 'linux.rocm.gpu.ecosystem.mi350.1' && steps.benchmark-python.outputs.python-path || inputs.python-version }}
         run: |
-          uv venv --python ${{ inputs.python-version }}
+          uv venv --python "$UV_PYTHON"
 
       - name: Install PyTorch
         run: |
@@ -127,7 +144,15 @@ jobs:
 
           # On OSDC, route through the pypi-cache /whl proxy (deps stay reachable behind the egress firewall) and clear the cache index vars so it wins over the cache default; off OSDC PYPI_CACHE_WHL_URL is unset so we hit download.pytorch.org.
           PYTORCH_INDEX="${PYPI_CACHE_WHL_URL:-https://download.pytorch.org/whl/cpu}"
-          UV_DEFAULT_INDEX= UV_INDEX= uv pip install -U "torch==${{ inputs.torch-version }}" --index-url "${PYTORCH_INDEX%/whl/*}/whl/${{ inputs.runtime-version }}"
+          UV_DEFAULT_INDEX= UV_INDEX= uv pip install -U "torch==${{ inputs.torch-version }}" --index-url "${PYTORCH_INDEX%/whl/*}/whl/${{ inputs.runtime-version }}" || exit
+          if [[ ${SPX_ASSIGNED_GPU:-} == 1 ]]; then
+            python - <<'PY'
+          import torch
+
+          if torch.cuda.device_count() != 1 or torch.ones(1, device="cuda:0").item() != 1:
+              raise SystemExit("Expected one usable ROCm GPU")
+          PY
+          fi
 
       - name: Install Helion
         run: |
@@ -240,7 +265,7 @@ jobs:
 
           source .venv/bin/activate
 
-          if [[ "${{ inputs.image }}" == rocm* ]]; then
+          if [[ "${{ inputs.image }}" == rocm* && "${{ inputs.runner }}" != linux.rocm.gpu.ecosystem.mi350.1 ]]; then
             # The ROCm runners expose every GPU of the host to the container,
             # so without a choice all the jobs a host takes share GPU 0 (and a
             # hang there aborts all of them). Spread the shards over the GPUs.
@@ -401,6 +426,14 @@ jobs:
         with:
           name: benchmark-results-${{ inputs.alias }}-${{ inputs.kernels }}
           path: test/test-reports
+
+      - name: Stop the isolated GPU container
+        if: always() && inputs.runner == 'linux.rocm.gpu.ecosystem.mi350.1'
+        shell: /bin/bash -e {0}
+        run: |
+          if [[ -x $RUNNER_TEMP/spx-gpu-container ]]; then
+            "$RUNNER_TEMP/spx-gpu-container" stop
+          fi
 
   upload-benchmark-results:
     needs: benchmark

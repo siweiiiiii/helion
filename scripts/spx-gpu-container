@@ -1,0 +1,100 @@
+#!/bin/bash
+# Start the job image from the runner, where the device plugin's assignment
+# is available. GitHub run steps then execute in that same container.
+set -euo pipefail
+
+if [[ ${0##*/} == bash ]]; then
+    # GitHub run and composite steps use a generated script in RUNNER_TEMP.
+    # Other Bash invocations still run on the host.
+    script=${!#}
+    if [[ $# == 0 || -z ${RUNNER_TEMP:-} || ${script%/*} != "$RUNNER_TEMP" || $script != *.sh ]]; then
+        exec /bin/bash "$@"
+    fi
+fi
+
+state="${RUNNER_TEMP:?}/spx-gpu"
+work_root=${RUNNER_TEMP%/*}
+cid_file="$state/container-id"
+
+if [[ ${0##*/} == bash ]]; then
+    step_env=(CI DEVICE_NAME DEVICE_TYPE HEAD_BRANCH HEAD_SHA JOB_ID JOB_NAME LD_LIBRARY_PATH
+              PYPI_CACHE_WHL_URL REPO RUN_ATTEMPT SCHEMA_VERSION WORKFLOW_RUN_ID)
+    while IFS= read -r name; do
+        case "$name" in
+            ACTIONS_ID_TOKEN_REQUEST_*|GITHUB_*|RUNNER_ARCH|RUNNER_ENVIRONMENT|RUNNER_NAME|RUNNER_OS|RUNNER_TEMP|RUNNER_TOOL_CACHE|HELION_*|UV_*)
+                step_env+=("$name") ;;
+        esac
+    done < <(compgen -e)
+
+    env_args=()
+    for name in "${step_env[@]}"; do
+        if [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -v $name ]]; then
+            env_args+=(--env "$name")
+        fi
+    done
+    step_path=()
+    IFS=: read -r -a path_entries <<< "$PATH"
+    for path in "${path_entries[@]}"; do
+        if [[ $path != "$state/bin" && ( $path == "$work_root/"* || $path == /root/* ) ]]; then
+            step_path+=("$path")
+        fi
+    done
+    container_path=$(IFS=:; echo "${step_path[*]}")
+    container_id=$(<"$cid_file")
+    mode=-c
+    if [[ ${1-} == -l ]]; then
+        mode=-lc
+        shift
+    fi
+    exec docker exec --workdir "$PWD" "${env_args[@]}" --env "SPX_STEP_PATH=$container_path" \
+        "$container_id" /bin/bash "$mode" 'export PATH="${SPX_STEP_PATH:+$SPX_STEP_PATH:}$PATH"; exec /bin/bash "$@"' bash "$@"
+fi
+
+case "${1:-}" in
+    start)
+        image=${2:?}
+        shift 2
+        if [[ $image == -* ]] ||
+            ! read -r group_flag render_group device_flag render_device extra < /etc/podinfo/gha-render-devices ||
+            [[ $group_flag != --group-add || ! $render_group =~ ^[0-9]+$ || $device_flag != --device ||
+                ! $render_device =~ ^/dev/dri/renderD[0-9]+$ || -n $extra || ! -c $render_device || ! -c /dev/kfd ]]; then
+            echo "The single-GPU runner must expose /dev/kfd and exactly one assigned render device" >&2
+            exit 1
+        fi
+        if [[ $GITHUB_WORKSPACE != "$work_root/"* || $RUNNER_TOOL_CACHE != "$work_root/"* ]]; then
+            echo "Expected the workspace and runner tool cache on the DinD shared work volume" >&2
+            exit 1
+        fi
+        mkdir -p -- "$state/bin" "$state/home" "$state/uv-cache" "$state/uv-python"
+        ln -s -- "$(realpath "$0")" "$state/bin/bash"
+        docker run --detach --rm --cidfile "$cid_file" --user root \
+            --device /dev/kfd --device "$render_device" --group-add "$render_group" "$@" \
+            --mount "type=bind,source=$work_root,target=$work_root" \
+            --mount "type=bind,source=$state/home,target=/root" \
+            --env SPX_ASSIGNED_GPU=1 \
+            --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory \
+            --env "GIT_CONFIG_VALUE_0=$GITHUB_WORKSPACE" \
+            --workdir "$GITHUB_WORKSPACE" --entrypoint /usr/bin/tail "$image" -f /dev/null
+        # Check the actual job container before it runs any workflow steps.
+        docker exec "$(<"$cid_file")" /bin/bash -c '
+            shopt -s nullglob
+            devices=(/dev/dri/renderD*)
+            if [[ ! -c /dev/kfd || ${#devices[@]} != 1 || ${devices[0]-} != "$1" ]]; then
+                echo "Expected only the assigned GPU render device inside the job container" >&2
+                exit 1
+            fi
+            printf "Assigned GPU device: %s\n" "$1"
+        ' bash "$render_device"
+        printf '%s\n' "$state/bin" >> "$GITHUB_PATH"
+        printf 'UV_CACHE_DIR=%s\nUV_PYTHON_INSTALL_DIR=%s\n' "$state/uv-cache" "$state/uv-python" >> "$GITHUB_ENV"
+        ;;
+    stop)
+        if [[ -s $cid_file ]]; then
+            container_id=$(<"$cid_file")
+            trap 'docker rm -f "$container_id"' EXIT
+            # setup-uv prunes and saves the cache on the host after the job steps.
+            docker exec "$container_id" /bin/chown -R --no-dereference "$(id -u):$(id -g)" "$state/uv-cache" "$state/uv-python"
+        fi
+        ;;
+    *) exit 2 ;;
+esac

@@ -83,7 +83,7 @@ jobs:
 
     name: test-${{ matrix.runtime-version }}-py${{ matrix.python-version }}-${{ matrix.pytorch-version }}-${{ matrix.triton-package || matrix.backend }}-${{ matrix.alias }}${{ matrix.shard-count && format('-shard{0}of{1}', matrix.shard-index, matrix.shard-count) || '' }}
 
-    container: ${{ matrix.image != '' && fromJSON(format('{{"image":"{0}","options":"{1}"}}', matrix.image, matrix.container-options)) || '' }}
+    container: ${{ matrix.runner != 'linux.rocm.gpu.ecosystem.mi350.1' && matrix.image != '' && fromJSON(format('{{"image":"{0}","options":"{1}"}}', matrix.image, matrix.container-options)) || '' }}
 
     runs-on: ${{ matrix.runner }}
 
@@ -96,6 +96,18 @@ jobs:
         shell: bash -l {0}
 
     steps:
+      - name: Check out code for isolated MI350X
+        if: matrix.runner == 'linux.rocm.gpu.ecosystem.mi350.1'
+        uses: actions/checkout@v7
+
+      - name: Start container with the runner's assigned GPU
+        if: matrix.runner == 'linux.rocm.gpu.ecosystem.mi350.1'
+        env:
+          ROCM_TEST_IMAGE: ${{ matrix.image }}
+        run: |
+          install -m 0755 scripts/spx-gpu-container "$RUNNER_TEMP/spx-gpu-container"
+          "$RUNNER_TEMP/spx-gpu-container" start "$ROCM_TEST_IMAGE"
+
       - name: Run NVIDIA command
         if: startsWith(matrix.image, 'nvidia')
         run: |
@@ -115,6 +127,7 @@ jobs:
           xpu-smi discovery || echo "xpu-smi not found"
 
       - name: Check out code
+        if: matrix.runner != 'linux.rocm.gpu.ecosystem.mi350.1'
         uses: actions/checkout@v7
 
       - name: Install system dependencies
@@ -156,9 +169,18 @@ jobs:
           # but should not occupy accelerator runners uploading new archives.
           save-cache: ${{ github.event_name == 'push' }}
 
+      - name: Set up Python for isolated MI350X
+        if: matrix.runner == 'linux.rocm.gpu.ecosystem.mi350.1'
+        id: spx-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
       - name: Create virtual environment
+        env:
+          UV_PYTHON: ${{ steps.spx-python.outputs.python-path || matrix.python-version }}
         run: |
-          uv venv --python ${{ matrix.python-version }}
+          uv venv --python "$UV_PYTHON"
 
       # TPU installs its (pinned) torch via the install-pytorch-for-torchtpu composite
       # action below; every other runtime installs torch here.
@@ -192,6 +214,14 @@ jobs:
               cp "$NVSHMEM_DEVICE_ROOT/nvidia/nvshmem/lib/libnvshmem_device.bc" "$NVSHMEM_LIB_DIR/"
               python -c "from torch.distributed._symmetric_memory._nvshmem_triton import NvshmemLibFinder; print(f'NVSHMEM device library: {NvshmemLibFinder.find_device_library()}')"
             fi
+          fi
+          if [[ ${SPX_ASSIGNED_GPU:-} == 1 ]]; then
+            python - <<'PY'
+          import torch
+
+          if torch.cuda.device_count() != 1 or torch.ones(1, device="cuda:0").item() != 1:
+              raise SystemExit("Expected one usable ROCm GPU")
+          PY
           fi
 
       - name: Install PyTorch (CPU nightly, pinned for TorchTPU)
@@ -484,15 +514,6 @@ jobs:
             export TRITON_XPU_GEN_NATIVE_CODE=1
           fi
           if [[ "${{ matrix.alias }}" == *mi350x* ]]; then
-            # The MI350X runner pods share their node's eight GPUs, and the
-            # container options pin every job to GPU 0: up to four test jobs
-            # ran on one GPU (OOMs with "0 bytes free", stalls) while the
-            # rest sat idle. Pick the least-used GPU as the tests start; the
-            # jitter keeps jobs that get here together from picking the same.
-            sleep $((RANDOM % 30))
-            GPU=$(python scripts/select_rocm_gpu.py) || { echo "::warning::GPU selection failed, staying on GPU 0"; GPU=0; }
-            export ROCR_VISIBLE_DEVICES=$GPU
-            rocminfo | grep -m1 "Uuid:.*GPU-" || true
             # Inductor shuts its Triton-compile subprocess pool down after
             # 60s idle, and the first compile after the test_autotune_* block
             # waited on a pool that never answered until the per-test timeout
@@ -549,6 +570,14 @@ jobs:
           # serially rather than assigning its tests to concurrent xdist workers.
           if [[ "${{ contains(matrix.alias, 'distributed') }}" == "true" ]]; then
             pytest -n0 -rf --timeout=$TIMEOUT --timeout-method=thread "${MARK_FLAGS[@]}" $EXTRA_FLAGS test/test_remote_copy.py::TestRemoteCopyGPU | tee >(eval $SKIP_CHECK)
+          fi
+
+      - name: Stop the isolated GPU container
+        if: always() && matrix.runner == 'linux.rocm.gpu.ecosystem.mi350.1'
+        shell: /bin/bash -e {0}
+        run: |
+          if [[ -x $RUNNER_TEMP/spx-gpu-container ]]; then
+            "$RUNNER_TEMP/spx-gpu-container" stop
           fi
 
   test-notebooks:
